@@ -1,14 +1,18 @@
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import signal
 import socket
+import subprocess
+import sys
 import threading
+import time
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -21,13 +25,23 @@ from sqlalchemy import func
 from forkline import models
 from forkline.database import SessionLocal
 from forkline.job_service import (
+    AGING_SECONDS_PER_PRIORITY,
     cancel_queued_job,
+    claim_next_job,
     get_job,
+    mark_worker_offline,
+    record_job_pgid,
     recover_jobs_from_offline_workers,
+    resume_job,
     submit_job,
+    suspend_job,
+    update_job_status,
+    update_worker_heartbeat,
 )
+from forkline.schemas import WaitTaskInput
 from forkline.tasks import TASK_REGISTRY
 from forkline.web.process_manager import process_manager
+from forkline.web.race_orchestrator import RACE_METADATA, race_orchestrator
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 LOCAL_HOSTNAME = socket.gethostname()
@@ -242,17 +256,19 @@ class ControlPlaneTracker:
                     obs.recovery_count = max(obs.recovery_count, 1)
 
                 job_extra[job.id] = {
-                    "finished_at": _serialize_dt(obs.finished_at),
+                    "finished_at": _serialize_dt(finished_at or obs.finished_at),
                     "recovered": obs.recovered,
                     "recovery_count": obs.recovery_count,
                     "recovered_from_worker": obs.recovered_from_worker,
                     "recovered_at": _serialize_dt(obs.recovered_at),
-                    "exit_code": telem.get("exit_code"),
-                    "failure_reason": telem.get("failure_reason"),
+                    "exit_code": getattr(job, "exit_code", None) if getattr(job, "exit_code", None) is not None else telem.get("exit_code"),
+                    "exit_signal": getattr(job, "exit_signal", None),
+                    "failure_reason": getattr(job, "failure_reason", None) or telem.get("failure_reason"),
                     "timed_out_killpg": bool(
                         telem.get("timed_out_killpg") or job.status == "TIMED_OUT"
                     ),
                     "spawned_child_pids": list(telem.get("spawned_child_pids", [])),
+                    "fenced_events": list(telem.get("fenced_events", [])),
                 }
 
             for w in workers_meta:
@@ -380,6 +396,9 @@ async def lifespan(app: FastAPI):
         if threading.current_thread() is threading.main_thread():
             for sig, prev in previous_handlers.items():
                 signal.signal(sig, prev)
+        active_run = race_orchestrator.get_active_run_id()
+        if active_run is not None:
+            race_orchestrator.abort_run(active_run)
         process_manager.cleanup_all()
 
 
@@ -389,11 +408,59 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 class SubmitJobRequest(BaseModel):
     task_name: str = "wait"
+    priority: int = 0
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
 def _serialize_dt(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt is not None else None
+
+
+def _compute_job_timings(
+    job: models.Job,
+    now: datetime,
+    finished_dt: datetime | None = None,
+) -> dict[str, float | None]:
+    created_at = getattr(job, "created_at", None)
+    started_at = getattr(job, "started_at", None)
+    finished_at = finished_dt if finished_dt is not None else getattr(job, "finished_at", None)
+
+    created_utc = (
+        created_at if created_at is None or created_at.tzinfo is not None else created_at.replace(tzinfo=timezone.utc)
+    )
+    started_utc = (
+        started_at if started_at is None or started_at.tzinfo is not None else started_at.replace(tzinfo=timezone.utc)
+    )
+    finished_utc = (
+        finished_at if finished_at is None or finished_at.tzinfo is not None else finished_at.replace(tzinfo=timezone.utc)
+    )
+
+    effective_priority = float(job.priority)
+    if job.status == "QUEUED" and created_utc is not None:
+        wait_sec = max(0.0, (now - created_utc).total_seconds())
+        effective_priority = round(job.priority + wait_sec / AGING_SECONDS_PER_PRIORITY, 2)
+
+    queue_wait_sec = None
+    if created_utc is not None:
+        wait_end = started_utc or finished_utc or now
+        queue_wait_sec = round(max(0.0, (wait_end - created_utc).total_seconds()), 2)
+
+    run_time_sec = None
+    if started_utc is not None:
+        run_end = finished_utc or (None if job.status in TERMINAL_JOB_STATUSES else now)
+        if run_end is not None:
+            run_time_sec = round(max(0.0, (run_end - started_utc).total_seconds()), 2)
+
+    turnaround_sec = None
+    if created_utc is not None and finished_utc is not None:
+        turnaround_sec = round(max(0.0, (finished_utc - created_utc).total_seconds()), 2)
+
+    return {
+        "effective_priority": effective_priority,
+        "queue_wait_seconds": queue_wait_sec,
+        "run_time_seconds": run_time_sec,
+        "turnaround_seconds": turnaround_sec,
+    }
 
 
 def _parse_worker_identity(worker_id: str) -> tuple[str | None, int | None]:
@@ -441,6 +508,8 @@ def _suggest_field_default(field_name: str, prop: dict[str, Any], raw_default: A
 def get_registered_tasks_metadata() -> list[dict[str, Any]]:
     tasks_meta: list[dict[str, Any]] = []
     for task_name, entry in TASK_REGISTRY.items():
+        if entry.get("lab_only"):
+            continue
         schema_cls = entry["schema"]
         task_fn = entry["function"]
         json_schema = schema_cls.model_json_schema()
@@ -520,6 +589,7 @@ def get_state_snapshot() -> dict[str, Any]:
     job_counts = {
         "QUEUED": 0,
         "RUNNING": 0,
+        "SUSPENDED": 0,
         "COMPLETED": 0,
         "TIMED_OUT": 0,
         "FAILED": 0,
@@ -592,6 +662,10 @@ def get_state_snapshot() -> dict[str, Any]:
     jobs_data = []
     for job in jobs:
         extra = job_extra.get(job.id, {})
+        created_at = getattr(job, "created_at", None)
+        started_at = getattr(job, "started_at", None)
+        timings = _compute_job_timings(job, now)
+
         jobs_data.append(
             {
                 "id": job.id,
@@ -599,18 +673,29 @@ def get_state_snapshot() -> dict[str, Any]:
                 "payload": job.payload,
                 "status": job.status,
                 "priority": job.priority,
+                "effective_priority": timings["effective_priority"],
+                "epoch": getattr(job, "epoch", 0),
+                "pgid": getattr(job, "pgid", None),
+                "context_switches": getattr(job, "context_switches", 0),
+                "preemptions": getattr(job, "preemptions", 0),
                 "worker_id": job.worker_id,
-                "created_at": _serialize_dt(getattr(job, "created_at", None)),
-                "started_at": _serialize_dt(getattr(job, "started_at", None)),
+                "created_at": _serialize_dt(created_at),
+                "started_at": _serialize_dt(started_at),
+                "suspended_at": _serialize_dt(getattr(job, "suspended_at", None)),
                 "finished_at": extra.get("finished_at"),
+                "queue_wait_seconds": timings["queue_wait_seconds"],
+                "run_time_seconds": timings["run_time_seconds"],
+                "turnaround_seconds": timings["turnaround_seconds"],
                 "recovered": extra.get("recovered", False),
                 "recovery_count": extra.get("recovery_count", 0),
                 "recovered_from_worker": extra.get("recovered_from_worker"),
                 "recovered_at": extra.get("recovered_at"),
                 "exit_code": extra.get("exit_code"),
+                "exit_signal": extra.get("exit_signal"),
                 "failure_reason": extra.get("failure_reason"),
                 "timed_out_killpg": extra.get("timed_out_killpg", False),
                 "spawned_child_pids": extra.get("spawned_child_pids", []),
+                "fenced_events": extra.get("fenced_events", []),
             }
         )
 
@@ -700,17 +785,18 @@ def api_submit_job(req: SubmitJobRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    job_id = submit_job(req.task_name, task_input)
+    job_id = submit_job(req.task_name, task_input, priority=req.priority)
     tracker.record_event(
         "info",
         "submitted",
-        f"Submitted Job #{job_id} ({req.task_name}) with {task_input.model_dump_json()}",
+        f"Submitted Job #{job_id} ({req.task_name}, pri={req.priority}) with {task_input.model_dump_json()}",
         job_id=job_id,
     )
 
     return {
         "id": job_id,
         "task_name": req.task_name,
+        "priority": req.priority,
         "payload": task_input.model_dump(),
         "status": "QUEUED",
     }
@@ -724,28 +810,109 @@ def api_get_job(job_id: int):
 
     extra = tracker.get_job_extra(job_id)
     telem = process_manager.get_job_telemetry().get(job_id, {})
+    timings = _compute_job_timings(job, datetime.now(timezone.utc))
 
     return {
         "id": job.id,
         "task_name": job.task_name,
         "status": job.status,
         "priority": job.priority,
+        "effective_priority": timings["effective_priority"],
+        "epoch": getattr(job, "epoch", 0),
+        "pgid": getattr(job, "pgid", None),
+        "context_switches": getattr(job, "context_switches", 0),
+        "preemptions": getattr(job, "preemptions", 0),
         "payload": job.payload,
         "worker_id": job.worker_id,
         "created_at": _serialize_dt(getattr(job, "created_at", None)),
         "started_at": _serialize_dt(getattr(job, "started_at", None)),
-        "finished_at": extra.get("finished_at"),
+        "suspended_at": _serialize_dt(getattr(job, "suspended_at", None)),
+        "finished_at": _serialize_dt(getattr(job, "finished_at", None)) or extra.get("finished_at"),
+        "queue_wait_seconds": timings["queue_wait_seconds"],
+        "run_time_seconds": timings["run_time_seconds"],
+        "turnaround_seconds": timings["turnaround_seconds"],
         "recovered": extra.get("recovered", False),
         "recovery_count": extra.get("recovery_count", 0),
         "recovered_from_worker": extra.get("recovered_from_worker"),
         "recovered_at": extra.get("recovered_at"),
-        "exit_code": telem.get("exit_code"),
-        "failure_reason": telem.get("failure_reason"),
+        "exit_code": getattr(job, "exit_code", None) if getattr(job, "exit_code", None) is not None else telem.get("exit_code"),
+        "exit_signal": getattr(job, "exit_signal", None),
+        "failure_reason": getattr(job, "failure_reason", None) or telem.get("failure_reason"),
         "timed_out_killpg": bool(
             telem.get("timed_out_killpg") or job.status == "TIMED_OUT"
         ),
         "spawned_child_pids": telem.get("spawned_child_pids", []),
+        "fenced_events": telem.get("fenced_events", []),
     }
+
+
+@app.post("/api/jobs/{job_id}/pause")
+def api_pause_job(job_id: int):
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job #{job_id} does not exist")
+    if job.status != "RUNNING" or not job.pgid:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job #{job_id} cannot be paused (status={job.status}, pgid={job.pgid}).",
+        )
+
+    sig_res = process_manager.signal_process_group(job.pgid, signal.SIGSTOP)
+    if sig_res.get("permission_denied"):
+        raise HTTPException(status_code=403, detail=sig_res["message"])
+    if not sig_res["delivered"]:
+        raise HTTPException(status_code=409, detail=sig_res["message"])
+
+    updated = suspend_job(job.id, worker_id=job.worker_id, epoch=job.epoch)
+    if not updated:
+        process_manager.signal_process_group(job.pgid, signal.SIGCONT)
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job #{job_id} state changed concurrently (epoch={job.epoch}).",
+        )
+
+    tracker.record_event(
+        "warn",
+        "preempted",
+        f"Preempted Job #{job_id} via SIGSTOP on PGID {job.pgid} (epoch={job.epoch})",
+        job_id=job_id,
+        worker_id=job.worker_id,
+    )
+    return {"id": job_id, "status": "SUSPENDED", "pgid": job.pgid, "signal": "SIGSTOP"}
+
+
+@app.post("/api/jobs/{job_id}/resume")
+def api_resume_job(job_id: int):
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job #{job_id} does not exist")
+    if job.status != "SUSPENDED" or not job.pgid:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job #{job_id} cannot be resumed (status={job.status}, pgid={job.pgid}).",
+        )
+
+    sig_res = process_manager.signal_process_group(job.pgid, signal.SIGCONT)
+    if sig_res.get("permission_denied"):
+        raise HTTPException(status_code=403, detail=sig_res["message"])
+    if not sig_res["delivered"]:
+        raise HTTPException(status_code=409, detail=sig_res["message"])
+
+    updated = resume_job(job.id, worker_id=job.worker_id, epoch=job.epoch)
+    if not updated:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job #{job_id} state changed concurrently (epoch={job.epoch}).",
+        )
+
+    tracker.record_event(
+        "info",
+        "resumed",
+        f"Resumed Job #{job_id} via SIGCONT on PGID {job.pgid} (epoch={job.epoch})",
+        job_id=job_id,
+        worker_id=job.worker_id,
+    )
+    return {"id": job_id, "status": "RUNNING", "pgid": job.pgid, "signal": "SIGCONT"}
 
 
 @app.post("/api/jobs/{job_id}/cancel")
@@ -843,3 +1010,102 @@ def api_dismiss_worker(pid: int):
 def api_clear_exited_workers():
     removed = process_manager.clear_exited()
     return {"removed": removed}
+
+
+# ---------- Race Condition Lab Endpoints ----------
+
+
+@app.get("/api/races")
+def api_list_races():
+    return {
+        "races": [
+            {"id": rid, **meta}
+            for rid, meta in RACE_METADATA.items()
+        ],
+        "active_run_id": race_orchestrator.get_active_run_id(),
+    }
+
+
+@app.post("/api/races/{race_name}/start")
+def api_start_race(race_name: str, mode: str = "guarded"):
+    if race_name not in RACE_METADATA:
+        raise HTTPException(status_code=404, detail=f"Unknown race: {race_name}")
+    if mode not in {"naive", "guarded", "both"}:
+        raise HTTPException(status_code=400, detail=f"Invalid mode: {mode}")
+    try:
+        run = race_orchestrator.start_run(race_name, mode=mode)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    tracker.record_event(
+        "race_demo",
+        "race_demo",
+        f"Started Race Lab run {run.run_id} ({race_name}, mode={mode})",
+    )
+    return {
+        "run_id": run.run_id,
+        "race": run.race,
+        "mode": run.mode,
+        "status": run.status,
+    }
+
+
+@app.get("/api/races/runs/{run_id}")
+def api_get_race_run(run_id: str):
+    run = race_orchestrator.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    return run.snapshot()
+
+
+@app.post("/api/races/runs/{run_id}/abort")
+def api_abort_race_run(run_id: str):
+    ok = race_orchestrator.abort_run(run_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    return {"run_id": run_id, "status": "aborted"}
+
+
+@app.get("/api/races/runs/{run_id}/stream")
+async def api_stream_race_run(run_id: str, request: Request):
+    run = race_orchestrator.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+
+    shutdown_event: asyncio.Event | None = getattr(
+        request.app.state, "shutdown_event", None
+    )
+
+    async def event_generator():
+        sent_seq = 0
+        try:
+            while not await request.is_disconnected():
+                if shutdown_event is not None and shutdown_event.is_set():
+                    break
+                snap = run.snapshot()
+                for ev in snap["events"]:
+                    if ev["seq"] > sent_seq:
+                        sent_seq = ev["seq"]
+                        yield f"data: {json.dumps(ev)}\n\n"
+                if snap["status"] != "running":
+                    yield f"event: done\ndata: {json.dumps(snap)}\n\n"
+                    break
+                if shutdown_event is not None:
+                    try:
+                        await asyncio.wait_for(shutdown_event.wait(), timeout=0.1)
+                        break
+                    except TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(0.1)
+        except asyncio.CancelledError:
+            return
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        },
+    )

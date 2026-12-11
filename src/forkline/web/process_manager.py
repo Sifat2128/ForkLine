@@ -10,12 +10,13 @@ import threading
 from typing import Any
 
 
-_CLAIMED_RE = re.compile(r"^Worker claimed job (\d+):\s*(.+)$")
+_CLAIMED_RE = re.compile(r"^Worker claimed job (\d+):\s*(\S+)(?:\s+\(epoch=(\d+)\))?$")
 _CHILD_PID_RE = re.compile(r"^Spawned child process with PID (\d+)$")
 _TIMEOUT_START_RE = re.compile(r"^Job (\d+) exceeded its time limit\.$")
 _TIMEOUT_DONE_RE = re.compile(r"^Job (\d+) timed out\.$")
 _COMPLETED_RE = re.compile(r"^Job (\d+) completed successfully\.$")
 _FAILED_RE = re.compile(r"^Job (\d+) failed:\s*(.+)$")
+_FENCED_RE = re.compile(r"^Job (\d+) fenced out on (\w+):\s*(.+)$")
 _EXIT_CODE_RE = re.compile(r"Task process exited with code (-?\d+)")
 _RECOVERED_RE = re.compile(r"^Recovered abandoned jobs:\s*\[([^\]]*)\]$")
 
@@ -39,7 +40,16 @@ class WorkerProcessManager:
     def __init__(self) -> None:
         self._workers: dict[int, ManagedWorker] = {}
         self._job_telemetry: dict[int, dict[str, Any]] = {}
+        self._log_listeners: list[Any] = []
         self._lock = threading.Lock()
+
+    def add_log_listener(self, callback: Any) -> None:
+        with self._lock:
+            self._log_listeners.append(callback)
+
+    def remove_log_listener(self, callback: Any) -> None:
+        with self._lock:
+            self._log_listeners = [cb for cb in self._log_listeners if cb is not callback]
 
     def _ensure_job_entry(self, job_id: int) -> dict[str, Any]:
         entry = self._job_telemetry.get(job_id)
@@ -50,6 +60,7 @@ class WorkerProcessManager:
                 "timed_out_killpg": False,
                 "spawned_child_pids": [],
                 "log_recovered": False,
+                "fenced_events": [],
                 "worker_pid": None,
             }
             self._job_telemetry[job_id] = entry
@@ -122,6 +133,18 @@ class WorkerProcessManager:
                     entry["exit_code"] = int(exit_match.group(1))
             return
 
+        if match := _FENCED_RE.match(stripped):
+            job_id = int(match.group(1))
+            status_name = match.group(2)
+            detail = match.group(3).strip()
+            with worker.lock:
+                if worker.current_job_id == job_id:
+                    worker.current_job_id = None
+            with self._lock:
+                entry = self._ensure_job_entry(job_id)
+                entry["fenced_events"].append(f"{status_name}: {detail}")
+            return
+
         if match := _RECOVERED_RE.match(stripped):
             raw_ids = match.group(1).strip()
             if raw_ids:
@@ -132,9 +155,12 @@ class WorkerProcessManager:
                             entry = self._ensure_job_entry(int(part))
                             entry["log_recovered"] = True
 
-    def spawn_worker(self) -> int:
+    def spawn_worker(self, env_overrides: dict[str, str] | None = None) -> int:
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        if env_overrides:
+            for k, v in env_overrides.items():
+                env[str(k)] = str(v)
 
         proc = subprocess.Popen(
             [sys.executable, "-m", "forkline.worker"],
@@ -169,6 +195,13 @@ class WorkerProcessManager:
                 with worker.lock:
                     worker.logs.append(cleaned)
                 self._parse_log_line(worker, cleaned)
+                with self._lock:
+                    listeners = list(self._log_listeners)
+                for cb in listeners:
+                    try:
+                        cb(worker.pid, cleaned)
+                    except Exception:
+                        pass
         finally:
             stdout.close()
             exit_code = worker.process.wait()
@@ -254,6 +287,10 @@ class WorkerProcessManager:
         """Hard crash (SIGKILL / kill -9): dies immediately without cleanup."""
         return self._send_signal(pid, signal.SIGKILL)
 
+    def signal_worker(self, pid: int, sig: signal.Signals) -> dict[str, Any]:
+        """Send an arbitrary OS signal (SIGUSR1, SIGUSR2, SIGSTOP, SIGCONT, etc.) to a worker."""
+        return self._send_signal(pid, sig)
+
     def dismiss_worker(self, pid: int) -> bool:
         """Remove an already-exited managed worker pane from memory."""
         with self._lock:
@@ -305,6 +342,32 @@ class WorkerProcessManager:
             )
         return result
 
+    def signal_process_group(self, pgid: int, sig: signal.Signals) -> dict[str, Any]:
+        """Send a process-group signal (e.g. SIGSTOP / SIGCONT) to a running job."""
+        try:
+            os.killpg(pgid, sig)
+            return {
+                "pgid": pgid,
+                "signal": sig.name,
+                "delivered": True,
+                "message": f"Sent {sig.name} to process group {pgid}.",
+            }
+        except ProcessLookupError:
+            return {
+                "pgid": pgid,
+                "signal": sig.name,
+                "delivered": False,
+                "message": f"Process group {pgid} no longer exists.",
+            }
+        except PermissionError:
+            return {
+                "pgid": pgid,
+                "signal": sig.name,
+                "delivered": False,
+                "permission_denied": True,
+                "message": f"Permission denied sending {sig.name} to PGID {pgid}.",
+            }
+
     def get_job_telemetry(self) -> dict[int, dict[str, Any]]:
         with self._lock:
             return {
@@ -314,6 +377,7 @@ class WorkerProcessManager:
                     "timed_out_killpg": info["timed_out_killpg"],
                     "spawned_child_pids": list(info["spawned_child_pids"]),
                     "log_recovered": info["log_recovered"],
+                    "fenced_events": list(info["fenced_events"]),
                     "worker_pid": info["worker_pid"],
                 }
                 for job_id, info in self._job_telemetry.items()

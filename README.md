@@ -729,3 +729,46 @@ timeouts, heartbeats, and recovery---but it still needs automated tests,
 stronger lease-based crash recovery, result/error observability,
 complete scheduling semantics, migration management, and project
 documentation before it should be presented as production-ready.
+
+
+---
+
+## Race Condition Lab & Race Theater
+
+ForkLine includes a live **Race Condition Lab** in the web control plane (`uvicorn forkline.web.server:app`) that spawns real `forkline.worker` subprocesses via `WorkerProcessManager`, submits real PostgreSQL jobs on isolated `FORKLINE_QUEUE` lanes, drives contention using real POSIX signals (`SIGSTOP`, `SIGCONT`, `SIGKILL`, `SIGUSR1`, `SIGUSR2`), and streams `job_events` + worker stdout into the **Race Theater** SVG swimlane modal.
+
+| Race | OS Analogue | Guard | How It Is Shown |
+| --- | --- | --- | --- |
+| **1. Multi-Worker Claim Contention** | SMP runqueue contention | `FOR UPDATE SKIP LOCKED` + priority/aging | 3 real workers woken via `SIGUSR2`; `naive` runs the same job in multiple PIDs (`DUPLICATE CLAIM`), `guarded` claims each job once in priority order. |
+| **2. Claim vs. Cancel Race** | `kill()` vs. dispatch | Atomic `UPDATE ... WHERE status = 'QUEUED'` | Worker claim races `cancel`; `naive` marks `CANCELLED` while `task_runner` stays alive (`GHOST PROCESS`), `guarded` allows exactly one winner. |
+| **3. Zombie Worker & Epoch Fencing** | Split-brain / seqlock lease fencing | `WHERE id = :id AND epoch = :epoch` + worker STONITH + `killpg` | `SIGSTOP` freezes Worker A; Worker B recovers (`epoch` `1→2`), kills A's orphan `PGID`, and completes (`epoch=3`); `SIGCONT` wakes A, whose stale write is `FENCED`. |
+| **4. Concurrent Recovery** | Thundering-herd reaper / double-requeue | `FOR UPDATE SKIP LOCKED` + `epoch = epoch + 1` | Victim dies via `SIGKILL`; 4 reapers woken by `SIGUSR1` race; `naive` bumps `epoch` multiple times, `guarded` requeues once. |
+| **5. Heartbeat vs. Mark-Offline** | Lease expiration vs. late renew | `UPDATE ... WHERE status = 'ACTIVE'` + self-fencing | Worker is `SIGSTOP`ped past stale TTL, marked `OFFLINE`, then `SIGCONT`ed; `naive` resurrects it to `ACTIVE`, `guarded` rejects heartbeat and self-fences. |
+| **6. Child Exit vs. Timeout `os.killpg`** | `waitpid()` reaping vs. timer kill | `transition_lock` + `proc.poll()` + `SIGCONT→SIGTERM→SIGKILL` | Job runtime straddles timeout; `guarded` yields one consistent terminal state (`COMPLETED` or `TIMED_OUT`) and reaps the `PGID` cleanly. |
+
+### How to Run the Lab
+
+1. Apply migrations and start the control plane:
+   ```bash
+   source .venv/bin/activate
+   python -m forkline.migrate_db
+   uvicorn forkline.web.server:app --reload
+   ```
+2. Open `http://127.0.0.1:8000` in your browser.
+3. Scroll to **Race Condition Lab**, pick **Naive**, **Guarded**, or **Both**, and click **Run Race** (or **Run All 6 Races**).
+4. Use **Dock / Minimize** in the Race Theater header to watch **Worker Fleet**, **Job Queue**, and **Live Worker Subprocess Terminals** update behind the modal, or click **Inspect #&lt;id&gt;** / **Replay** after a run completes.
+
+### 5-Minute Teacher Demo Script
+
+1. **Start with #3 (Zombie Worker & Epoch Fencing) in `Both` mode** (~1.5 min):
+   - Click **Run Race** on Card 3 with **Both** selected.
+   - Click **Dock / Minimize** briefly to point at **Worker Fleet** (Worker A freezing and going `STALE` → `OFFLINE`, Worker B spawning and claiming) and **Live Terminals**.
+   - Click **Expand** in the bottom-left dock: point out `LOST UPDATE` in the `Naive` phase vs. `FENCED (ep=1 rejected)` + `orphan_killed` + `self-fencing` in the `Guarded` phase. Click any `FENCED` node to show the exact SQL guard in **Event Inspector**.
+2. **Show #1 (Multi-Worker Claim Contention) in `Both` mode** (~1 min):
+   - Point out 3 real worker PIDs woken simultaneously via `SIGUSR2`. In `Naive`, show the same job running in multiple PIDs; in `Guarded`, show priority `10` claimed before priority `1` and the 3rd worker idle.
+3. **Show #2 (Claim vs. Cancel) in `Both` mode** (~45 sec):
+   - Point out the `GHOST PROCESS` in `Naive` (DB `CANCELLED` while `PGID` still runs) vs. atomic single-winner in `Guarded`.
+4. **Show #4 (Concurrent Recovery) & #5 (Heartbeat vs. Offline) in `Guarded` mode** (~1 min):
+   - Point out `SIGKILL` on Victim + 4 `SIGUSR1` reapers producing only `1` `epoch_bump` (#4) and late heartbeat rejection + STONITH self-fencing (#5).
+5. **Show #6 (Child Exit vs. Timeout `os.killpg`) in `Guarded` mode** (~45 sec):
+   - Click **Inspect #&lt;id&gt;** on the finished job to verify `exit_code`, `exit_signal`, `pgid=None`, `context_switches`, and timings.

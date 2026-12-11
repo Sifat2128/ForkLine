@@ -20,3 +20,8 @@ forkline = "forkline.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+markers = [
+    "naive_race: real-process tests verifying naive mode reproduces concurrency violations",
+]

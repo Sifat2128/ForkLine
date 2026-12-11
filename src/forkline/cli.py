@@ -25,8 +25,10 @@ def handle_submit(args: argparse.Namespace) -> None:
     job_id = submit_job(
         task_name=args.task,
         task_input=task_input,
+        priority=args.priority,
     )
     print(f"Job submitted successfully. ID: {job_id}")
+    print(f"Priority: {args.priority}")
     print("Status: QUEUED")
 
 
@@ -38,15 +40,17 @@ def handle_list(args: argparse.Namespace) -> None:
         print("No jobs found.")
         return
 
-    print(f"{'ID':<6} {'TASK':<12} {'STATUS':<12} {'PRIORITY':<9} {'CREATED AT'}")
-    print("-" * 75)
+    print(f"{'ID':<6} {'TASK':<12} {'STATUS':<12} {'PRI':<5} {'EPOCH':<6} {'PGID':<8} {'CREATED AT'}")
+    print("-" * 80)
 
     for job in jobs:
         print(
             f"{job.id:<6} "
             f"{job.task_name:<12} "
             f"{job.status:<12} "
-            f"{job.priority:<9} "
+            f"{job.priority:<5} "
+            f"{getattr(job, 'epoch', 0):<6} "
+            f"{str(getattr(job, 'pgid', None) or '-'):<8} "
             f"{job.created_at}"
         )
 def handle_get_job(args:argparse.Namespace)->None:
@@ -54,12 +58,19 @@ def handle_get_job(args:argparse.Namespace)->None:
     if not job:
         print(f"Job with id {args.job_id} does not exist")
         raise SystemExit(1)
-    print(f"ID:         {job.id}")
-    print(f"Task:       {job.task_name}")
-    print(f"Status:     {job.status}")
-    print(f"Priority:   {job.priority}")
-    print(f"Payload:    {job.payload}")
-    print(f"Created at: {job.created_at}")
+    print(f"ID:               {job.id}")
+    print(f"Task:             {job.task_name}")
+    print(f"Status:           {job.status}")
+    print(f"Priority:         {job.priority}")
+    print(f"Epoch:            {getattr(job, 'epoch', 0)}")
+    print(f"PGID:             {getattr(job, 'pgid', None)}")
+    print(f"Context Switches: {getattr(job, 'context_switches', 0)}")
+    print(f"Preemptions:      {getattr(job, 'preemptions', 0)}")
+    print(f"Exit Code/Signal: {getattr(job, 'exit_code', None)} / {getattr(job, 'exit_signal', None)}")
+    print(f"Payload:          {job.payload}")
+    print(f"Created at:       {job.created_at}")
+    print(f"Started at:       {job.started_at}")
+    print(f"Finished at:      {getattr(job, 'finished_at', None)}")
 
 def handle_cancel_queued_job(args:argparse.Namespace) -> None:
     cancelled = cancel_queued_job(args.job_id)
@@ -100,6 +111,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         required=True,
         help="Number of seconds for the task",
+    )
+
+    submit_parser.add_argument(
+        "--priority",
+        type=int,
+        default=0,
+        help="Scheduling priority (higher runs sooner; aging prevents starvation)",
     )
 
     submit_parser.set_defaults(handler=handle_submit)

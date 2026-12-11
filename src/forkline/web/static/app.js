@@ -101,6 +101,7 @@ function statusBadgeHtml(status) {
   const map = {
     QUEUED: "bg-amber-500/15 text-amber-300 border-amber-500/35",
     RUNNING: "bg-sky-500/15 text-sky-300 border-sky-500/40",
+    SUSPENDED: "bg-purple-500/15 text-purple-300 border-purple-500/40",
     COMPLETED: "bg-emerald-500/15 text-emerald-300 border-emerald-500/35",
     TIMED_OUT: "bg-rose-500/15 text-rose-300 border-rose-500/40",
     FAILED: "bg-red-500/15 text-red-300 border-red-500/40",
@@ -116,7 +117,7 @@ function statusBadgeHtml(status) {
 
 function highlightLogLine(line) {
   const safe = escapeHtml(line);
-  if (/Recovered abandoned|requeued/i.test(line)) {
+  if (/Recovered abandoned|requeued|fenced out/i.test(line)) {
     return `<span class="text-amber-300 font-semibold">${safe}</span>`;
   }
   if (/TIMED_OUT|exceeded its time limit|timed out|SIGKILL|code -9|failed|error|traceback/i.test(line)) {
@@ -150,13 +151,34 @@ async function apiRequest(url, method = "GET", body = null) {
   return data;
 }
 
-async function submitTaskJob(taskName, payload) {
+async function submitTaskJob(taskName, payload, priority = 0) {
   const data = await apiRequest("/api/jobs", "POST", {
     task_name: taskName,
+    priority,
     payload,
   });
-  showToast(`Job #${data.id} queued (${taskName})`, "info");
+  showToast(`Job #${data.id} queued (${taskName}, pri=${priority})`, "info");
   return data;
+}
+
+async function pauseJob(jobId) {
+  try {
+    await apiRequest(`/api/jobs/${jobId}/pause`, "POST");
+    showToast(`Job #${jobId} paused (SIGSTOP)`, "warn");
+    if (state.inspectedJobId === jobId) await openJobInspector(jobId);
+  } catch (err) {
+    showToast(`Pause failed: ${err.message}`, "warn");
+  }
+}
+
+async function resumeJob(jobId) {
+  try {
+    await apiRequest(`/api/jobs/${jobId}/resume`, "POST");
+    showToast(`Job #${jobId} resumed (SIGCONT)`, "info");
+    if (state.inspectedJobId === jobId) await openJobInspector(jobId);
+  } catch (err) {
+    showToast(`Resume failed: ${err.message}`, "warn");
+  }
 }
 
 async function cancelJob(jobId) {
@@ -621,29 +643,40 @@ function renderJobs(data) {
       const recoveredPill = job.recovered
         ? `<span title="Recovered from offline worker ${escapeHtml(job.recovered_from_worker || "")}" class="ml-1.5 text-[9px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35">RECOVERED${job.recovery_count > 1 ? ` ×${job.recovery_count}` : ""}</span>`
         : "";
+      const metaSub = `<div class="text-[9px] text-slate-500 mt-0.5">ep=${job.epoch ?? 0} · pri=${job.status === "QUEUED" ? `${job.effective_priority} (${job.priority})` : job.priority}${job.pgid ? ` · pgid=${job.pgid}` : ""}</div>`;
 
       let statusNote = "";
       if (job.status === "TIMED_OUT" || job.timed_out_killpg) {
-        statusNote = `<div class="text-[9px] text-rose-400/80 mt-0.5">os.killpg (10s TTL)</div>`;
-      } else if (job.status === "FAILED" && job.exit_code !== null && job.exit_code !== undefined) {
-        statusNote = `<div class="text-[9px] text-red-400/80 mt-0.5">exit code ${job.exit_code}</div>`;
+        statusNote = `<div class="text-[9px] text-rose-400/80 mt-0.5">os.killpg${job.exit_signal ? ` (${escapeHtml(job.exit_signal)})` : ""}</div>`;
+      } else if (job.status === "FAILED" && (job.exit_code !== null && job.exit_code !== undefined || job.exit_signal)) {
+        statusNote = `<div class="text-[9px] text-red-400/80 mt-0.5">exit ${job.exit_code ?? "?"}${job.exit_signal ? ` (${escapeHtml(job.exit_signal)})` : ""}</div>`;
+      } else if (job.context_switches > 1 || job.preemptions > 0) {
+        statusNote = `<div class="text-[9px] text-slate-400/80 mt-0.5">cs=${job.context_switches} · pre=${job.preemptions}</div>`;
       }
 
       const cancelBtn =
         job.status === "QUEUED"
           ? `<button type="button" data-action="cancel-job" data-job-id="${job.id}" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-rose-500/20 text-slate-300 hover:text-rose-300 border border-borderline hover:border-rose-500/40 text-[10px] transition cursor-pointer">Cancel</button>`
           : "";
+      const pauseBtn =
+        job.status === "RUNNING" && job.pgid
+          ? `<button type="button" data-action="pause-job" data-job-id="${job.id}" class="px-2 py-0.5 rounded bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/35 text-[10px] transition cursor-pointer">Pause</button>`
+          : "";
+      const resumeBtn =
+        job.status === "SUSPENDED" && job.pgid
+          ? `<button type="button" data-action="resume-job" data-job-id="${job.id}" class="px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/35 text-[10px] transition cursor-pointer">Resume</button>`
+          : "";
 
       return `
         <tr data-job-row="${job.id}" class="hover:bg-slate-800/35 transition cursor-pointer">
-          <td class="py-2.5 px-3.5 text-slate-200 font-semibold whitespace-nowrap">#${job.id}${recoveredPill}</td>
+          <td class="py-2.5 px-3.5 text-slate-200 font-semibold whitespace-nowrap">#${job.id}${recoveredPill}${metaSub}</td>
           <td class="py-2.5 px-3 text-sky-300 whitespace-nowrap">${escapeHtml(job.task_name)}</td>
           <td class="py-2.5 px-3 text-slate-400 max-w-[170px] truncate" title="${escapeHtml(job.payload)}">${escapeHtml(job.payload)}</td>
           <td class="py-2.5 px-3 whitespace-nowrap">${statusBadgeHtml(job.status)}${statusNote}</td>
           <td class="py-2.5 px-3 text-slate-400 max-w-[160px] truncate">${job.worker_id ? escapeHtml(job.worker_id) : '<span class="text-slate-600">unassigned</span>'}</td>
           <td class="py-2.5 px-3 text-right text-slate-300 whitespace-nowrap">${formatDuration(job, data.server_time)}</td>
           <td class="py-2.5 px-3 text-right whitespace-nowrap space-x-1">
-            ${cancelBtn}
+            ${pauseBtn}${resumeBtn}${cancelBtn}
             <button type="button" data-action="inspect-job" data-job-id="${job.id}" class="px-2 py-0.5 rounded bg-obsidian hover:bg-slate-800 text-slate-400 hover:text-slate-200 border border-borderline text-[10px] transition cursor-pointer">Inspect</button>
           </td>
         </tr>`;
@@ -668,14 +701,28 @@ function renderEvents(data) {
     warn: "text-amber-300 border-amber-500/30 bg-amber-500/5",
     danger: "text-rose-300 border-rose-500/30 bg-rose-500/5",
     muted: "text-slate-400 border-slate-700 bg-slate-800/30",
+    race_demo: "text-sky-200 border-sky-400/40 bg-sky-500/10",
+    fenced: "text-amber-200 border-amber-400/45 bg-amber-500/10",
+    conflict: "text-purple-200 border-purple-400/45 bg-purple-500/10",
+    reaped: "text-emerald-200 border-emerald-400/45 bg-emerald-500/10",
+  };
+
+  const kindTag = {
+    race_demo: "RACE",
+    fenced: "FENCED",
+    conflict: "CONFLICT",
+    reaped: "REAPED",
   };
 
   listEl.innerHTML = events
     .map((ev) => {
       const cls = levelColor[ev.level] || levelColor.muted;
+      const tag = kindTag[ev.kind]
+        ? `<span class="text-[9px] px-1.5 py-0.5 rounded bg-obsidian/80 border border-current/30 font-semibold mr-1.5">${kindTag[ev.kind]}</span>`
+        : "";
       return `
         <div class="px-2.5 py-1.5 rounded border ${cls} flex items-start justify-between gap-2">
-          <span class="leading-snug">${escapeHtml(ev.message)}</span>
+          <span class="leading-snug">${tag}${escapeHtml(ev.message)}</span>
           <span class="text-[10px] text-slate-500 shrink-0">${formatIsoTime(ev.timestamp)}</span>
         </div>`;
     })
@@ -909,10 +956,19 @@ async function openJobInspector(jobId) {
 
       <div class="grid grid-cols-2 gap-2.5 rounded-lg bg-obsidian border border-borderline p-3 text-[11px]">
         <div><span class="text-slate-500">ID:</span> <span class="text-slate-200">#${job.id}</span></div>
-        <div><span class="text-slate-500">Priority:</span> <span class="text-slate-200">${job.priority}</span></div>
+        <div><span class="text-slate-500">Priority:</span> <span class="text-slate-200">${job.priority}${job.effective_priority !== undefined ? ` (eff ${job.effective_priority})` : ""}</span></div>
+        <div><span class="text-slate-500">Epoch:</span> <span class="text-slate-200">${job.epoch ?? 0}</span></div>
+        <div><span class="text-slate-500">PGID:</span> <span class="text-slate-200">${job.pgid ?? "—"}</span></div>
+        <div><span class="text-slate-500">Context Switches:</span> <span class="text-slate-200">${job.context_switches ?? 0}</span></div>
+        <div><span class="text-slate-500">Preemptions:</span> <span class="text-slate-200">${job.preemptions ?? 0}</span></div>
+        <div><span class="text-slate-500">Queue Wait:</span> <span class="text-slate-200">${job.queue_wait_seconds !== null && job.queue_wait_seconds !== undefined ? `${job.queue_wait_seconds}s` : "—"}</span></div>
+        <div><span class="text-slate-500">Run Time:</span> <span class="text-slate-200">${job.run_time_seconds !== null && job.run_time_seconds !== undefined ? `${job.run_time_seconds}s` : "—"}</span></div>
+        <div><span class="text-slate-500">Turnaround:</span> <span class="text-slate-200">${job.turnaround_seconds !== null && job.turnaround_seconds !== undefined ? `${job.turnaround_seconds}s` : "—"}</span></div>
+        <div><span class="text-slate-500">Exit Code / Sig:</span> <span class="text-slate-200">${job.exit_code ?? "—"} / ${escapeHtml(job.exit_signal || "—")}</span></div>
         <div class="col-span-2"><span class="text-slate-500">Worker ID:</span> <span class="text-slate-200">${escapeHtml(job.worker_id || "unassigned")}</span></div>
         <div class="col-span-2"><span class="text-slate-500">Created At:</span> <span class="text-slate-300">${escapeHtml(job.created_at || "—")}</span></div>
         <div class="col-span-2"><span class="text-slate-500">Started At:</span> <span class="text-slate-300">${escapeHtml(job.started_at || "—")}</span></div>
+        <div class="col-span-2"><span class="text-slate-500">Suspended At:</span> <span class="text-slate-300">${escapeHtml(job.suspended_at || "—")}</span></div>
         <div class="col-span-2"><span class="text-slate-500">Finished At:</span> <span class="text-slate-300">${escapeHtml(job.finished_at || "—")}</span></div>
         ${childBlock}
       </div>
@@ -1001,8 +1057,10 @@ document.getElementById("submit-job-form").addEventListener("submit", async (e) 
   e.preventDefault();
   showFormError("");
   const payload = collectPayloadFromForm();
+  const priRaw = Number(document.getElementById("job-priority").value);
+  const priority = Number.isInteger(priRaw) ? priRaw : 0;
   try {
-    await submitTaskJob(state.selectedTask, payload);
+    await submitTaskJob(state.selectedTask, payload, priority);
   } catch (err) {
     showFormError(err.message);
     showToast(`Validation / submit error: ${err.message}`, "danger");
@@ -1083,6 +1141,18 @@ document.getElementById("jobs-tbody").addEventListener("click", (e) => {
     cancelJob(Number(cancelBtn.dataset.jobId));
     return;
   }
+  const pauseBtn = e.target.closest('[data-action="pause-job"]');
+  if (pauseBtn) {
+    e.stopPropagation();
+    pauseJob(Number(pauseBtn.dataset.jobId));
+    return;
+  }
+  const resumeBtn = e.target.closest('[data-action="resume-job"]');
+  if (resumeBtn) {
+    e.stopPropagation();
+    resumeJob(Number(resumeBtn.dataset.jobId));
+    return;
+  }
   const inspectBtn = e.target.closest('[data-action="inspect-job"]');
   if (inspectBtn) {
     e.stopPropagation();
@@ -1128,6 +1198,716 @@ document.addEventListener("keydown", (e) => {
     closeJobInspector();
   }
 });
+
+// ---------- Race Condition Lab & Race Theater ----------
+
+const RACE_LAB_DEFS = [
+  {
+    id: "claim_contention",
+    title: "1. Multi-Worker Claim Contention",
+    analogue: "SMP runqueue contention",
+    desc: "3 real workers woken via SIGUSR2 race for 2 jobs; compare unprotected SELECT->UPDATE vs. FOR UPDATE SKIP LOCKED.",
+  },
+  {
+    id: "claim_vs_cancel",
+    title: "2. Claim vs. Cancel Race",
+    analogue: "kill() vs. dispatch",
+    desc: "Worker claim races cancellation on a QUEUED job; naive creates a ghost process, guarded allows exactly one winner.",
+  },
+  {
+    id: "epoch_fencing",
+    title: "3. Zombie Worker & Epoch Fencing",
+    analogue: "Split-brain / seqlock lease fencing",
+    desc: "SIGSTOP freezes Worker A; recovery bumps epoch & kills orphan PGID; SIGCONT tests late zombie write vs. epoch fence.",
+  },
+  {
+    id: "concurrent_recovery",
+    title: "4. Concurrent Recovery",
+    analogue: "Thundering-herd reaper / double-requeue",
+    desc: "Victim worker dies via SIGKILL; 4 live workers woken by SIGUSR1 race to recover the abandoned job.",
+  },
+  {
+    id: "heartbeat_vs_offline",
+    title: "5. Heartbeat vs. Mark-Offline",
+    analogue: "Lease expiration vs. late renew",
+    desc: "SIGSTOP stalls worker past stale TTL; recovery marks OFFLINE; SIGCONT fires late heartbeat (resurrect vs. STONITH).",
+  },
+  {
+    id: "child_exit_vs_killpg",
+    title: "6. Child Exit vs. Timeout os.killpg",
+    analogue: "waitpid() reaping vs. timer kill",
+    desc: "Job runtime straddles worker timeout; guarded serializes poll() + killpg + reap cleanly with zero zombies.",
+  },
+];
+
+const raceTheater = {
+  runId: null,
+  race: null,
+  mode: "guarded",
+  status: "idle",
+  events: [],
+  displayedEvents: [],
+  verdict: null,
+  codeDiff: "",
+  jobIds: [],
+  selectedSeq: null,
+  source: null,
+  replayTimers: [],
+  docked: false,
+  cardModes: {
+    claim_contention: "guarded",
+    claim_vs_cancel: "guarded",
+    epoch_fencing: "guarded",
+    concurrent_recovery: "guarded",
+    heartbeat_vs_offline: "guarded",
+    child_exit_vs_killpg: "guarded",
+  },
+};
+
+function renderRaceLabCards() {
+  const grid = document.getElementById("race-lab-grid");
+  if (!grid) return;
+
+  grid.innerHTML = RACE_LAB_DEFS.map((r) => {
+    const mode = raceTheater.cardModes[r.id] || "guarded";
+    return `
+      <div data-race-card="${r.id}" class="rounded-lg border border-borderline bg-panel/75 p-3.5 flex flex-col justify-between gap-3">
+        <div>
+          <div class="flex items-start justify-between gap-2">
+            <h3 class="font-mono text-xs font-semibold text-slate-100">${escapeHtml(r.title)}</h3>
+            <span class="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700 shrink-0">${escapeHtml(r.analogue)}</span>
+          </div>
+          <p class="mt-1.5 text-[11px] text-slate-400 leading-relaxed">${escapeHtml(r.desc)}</p>
+        </div>
+
+        <div class="space-y-2">
+          <div data-race-result="${r.id}" class="rounded-md border border-borderline/70 bg-obsidian/80 px-2.5 py-2 text-[11px] font-mono text-slate-500">
+            Ready — select mode &amp; click Run Race
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="inline-flex rounded-md border border-borderline bg-obsidian p-0.5 text-[10px] font-mono">
+              ${["naive", "guarded", "both"]
+                .map(
+                  (m) => `
+                <button type="button" data-card-mode="${r.id}:${m}" class="px-2 py-0.5 rounded cursor-pointer ${
+                  mode === m ? "bg-slate-700 text-slate-100" : "text-slate-400 hover:text-slate-200"
+                }">${m.charAt(0).toUpperCase() + m.slice(1)}</button>`
+                )
+                .join("")}
+            </div>
+            <button
+              type="button"
+              data-race-run="${r.id}"
+              class="px-3 py-1 rounded bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/40 text-[11px] font-mono font-medium transition cursor-pointer"
+            >
+              Run Race
+            </button>
+          </div>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+function clearReplayTimers() {
+  for (const t of raceTheater.replayTimers) {
+    clearTimeout(t);
+  }
+  raceTheater.replayTimers = [];
+}
+
+function closeRaceSse() {
+  if (raceTheater.source) {
+    raceTheater.source.close();
+    raceTheater.source = null;
+  }
+}
+
+function setTheaterDocked(docked) {
+  raceTheater.docked = docked;
+  const modal = document.getElementById("race-theater-modal");
+  const dock = document.getElementById("race-theater-dock");
+  if (docked) {
+    modal.classList.add("hidden");
+    dock.classList.remove("hidden");
+  } else {
+    dock.classList.add("hidden");
+    modal.classList.remove("hidden");
+  }
+}
+
+function closeRaceTheater() {
+  clearReplayTimers();
+  closeRaceSse();
+  document.getElementById("race-theater-modal").classList.add("hidden");
+  document.getElementById("race-theater-dock").classList.add("hidden");
+  raceTheater.docked = false;
+}
+
+function updateTheaterChrome() {
+  const def = RACE_LAB_DEFS.find((r) => r.id === raceTheater.race);
+  document.getElementById("rt-title").textContent = def ? def.title : raceTheater.race || "—";
+  document.getElementById("rt-analogue").textContent = def ? def.analogue : "";
+  document.getElementById("rt-dock-title").textContent = def ? def.title : "Race Theater";
+  document.getElementById("rt-dock-status").textContent = `${raceTheater.mode} · ${raceTheater.status} (${raceTheater.displayedEvents.length} events)`;
+
+  const pill = document.getElementById("rt-status-pill");
+  const isRunning = raceTheater.status === "running";
+  if (isRunning) {
+    pill.className = "text-[10px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35";
+    pill.textContent = "RUNNING LIVE";
+  } else if (raceTheater.status === "aborted") {
+    pill.className = "text-[10px] px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/35";
+    pill.textContent = "ABORTED";
+  } else if (raceTheater.status === "completed") {
+    pill.className = "text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35";
+    pill.textContent = "COMPLETED";
+  } else {
+    pill.className = "text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700";
+    pill.textContent = raceTheater.status.toUpperCase();
+  }
+
+  document.getElementById("rt-btn-abort").classList.toggle("hidden", !isRunning);
+  document.getElementById("rt-dock-abort").classList.toggle("hidden", !isRunning);
+  document.getElementById("rt-btn-replay").classList.toggle("hidden", isRunning || raceTheater.events.length === 0);
+
+  document.querySelectorAll(".rt-mode-btn").forEach((b) => {
+    const active = b.dataset.rtMode === raceTheater.mode;
+    b.className = active
+      ? "rt-mode-btn px-2.5 py-1 rounded bg-slate-700 text-slate-100 cursor-pointer"
+      : "rt-mode-btn px-2.5 py-1 rounded text-slate-400 hover:text-slate-200 cursor-pointer";
+  });
+
+  const verdictBar = document.getElementById("rt-verdict");
+  const verdictText = document.getElementById("rt-verdict-text");
+  if (raceTheater.verdict) {
+    const v = raceTheater.verdict;
+    if (v.violation_observed) {
+      verdictBar.className = "px-4 py-2.5 border-b border-rose-500/40 bg-rose-950/30 font-mono text-xs text-rose-200 flex flex-wrap items-center justify-between gap-2";
+    } else if (v.passed) {
+      verdictBar.className = "px-4 py-2.5 border-b border-emerald-500/40 bg-emerald-950/25 font-mono text-xs text-emerald-200 flex flex-wrap items-center justify-between gap-2";
+    } else {
+      verdictBar.className = "px-4 py-2.5 border-b border-borderline bg-obsidian/80 font-mono text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2";
+    }
+    verdictText.textContent = v.headline || "Completed";
+  } else {
+    verdictBar.className = "px-4 py-2.5 border-b border-borderline bg-obsidian/80 font-mono text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2";
+    verdictText.textContent = isRunning ? "Streaming real worker & PostgreSQL events..." : "Ready";
+  }
+
+  const jobLinksEl = document.getElementById("rt-job-links");
+  jobLinksEl.innerHTML = (raceTheater.jobIds || [])
+    .map(
+      (jid) =>
+        `<button type="button" data-rt-inspect="${jid}" class="px-2 py-0.5 rounded bg-obsidian hover:bg-slate-800 text-sky-300 border border-borderline text-[11px] cursor-pointer">Inspect #${jid}</button>`
+    )
+    .join("");
+
+  renderTheaterEvidenceAndDiff();
+}
+
+function renderTheaterEvidenceAndDiff() {
+  const evHost = document.getElementById("rt-job-evidence");
+  const diffHost = document.getElementById("rt-code-diff");
+  const v = raceTheater.verdict;
+
+  let rows = [];
+  let offsetSummaries = [];
+  let calibration = null;
+  if (v && Array.isArray(v.job_evidence)) {
+    rows = v.job_evidence.map((r) => ({ ...r, phase: v.mode || raceTheater.mode }));
+    calibration = v.calibration || null;
+    if (Array.isArray(v.per_offset_summary)) {
+      offsetSummaries = v.per_offset_summary.map((s) => ({ ...s, phase: v.mode || raceTheater.mode }));
+    }
+  } else if (v && Array.isArray(v.phases)) {
+    for (const ph of v.phases) {
+      if (ph.calibration) calibration = ph.calibration;
+      if (Array.isArray(ph.job_evidence)) {
+        for (const r of ph.job_evidence) {
+          rows.push({ ...r, phase: ph.mode });
+        }
+      }
+      if (Array.isArray(ph.per_offset_summary)) {
+        for (const s of ph.per_offset_summary) {
+          offsetSummaries.push({ ...s, phase: ph.mode });
+        }
+      }
+    }
+  }
+
+  if (rows.length > 0) {
+    evHost.classList.remove("hidden");
+    const offsetTable =
+      offsetSummaries.length > 0
+        ? `<div class="text-[10px] text-slate-400 uppercase tracking-wider mt-2">Per-Offset Summary</div>
+           <div class="overflow-x-auto rounded-lg border border-borderline bg-obsidian">
+             <table class="w-full text-left text-[10px]">
+               <thead class="border-b border-borderline text-slate-500">
+                 <tr>
+                   <th class="p-1.5">Mode</th>
+                   <th class="p-1.5">Off</th>
+                   <th class="p-1.5">Done</th>
+                   <th class="p-1.5">T/O</th>
+                   <th class="p-1.5">Fail</th>
+                   <th class="p-1.5">2×Wr</th>
+                   <th class="p-1.5">Bad</th>
+                 </tr>
+               </thead>
+               <tbody class="divide-y divide-borderline/50">
+                 ${offsetSummaries
+                   .map(
+                     (s) => `<tr class="${s.inconsistent > 0 || s.double_writes > 0 ? "text-rose-300" : "text-slate-300"}">
+                       <td class="p-1.5">${escapeHtml(s.phase)}</td>
+                       <td class="p-1.5">${s.offset_ms >= 0 ? "+" : ""}${s.offset_ms}ms</td>
+                       <td class="p-1.5">${s.completed}</td>
+                       <td class="p-1.5">${s.timed_out}</td>
+                       <td class="p-1.5">${s.failed}</td>
+                       <td class="p-1.5">${s.double_writes}</td>
+                       <td class="p-1.5">${s.inconsistent}</td>
+                     </tr>`
+                   )
+                   .join("")}
+               </tbody>
+             </table>
+           </div>`
+        : "";
+
+    const calLine = calibration
+      ? `<div class="text-[10px] text-slate-400">Calibrated exit latency: median ${calibration.median_ms}ms (spread ${calibration.spread_ms}ms) · offsets: ${calibration.offsets_ms.map((o) => `${o >= 0 ? "+" : ""}${o}ms`).join(", ")}</div>`
+      : "";
+
+    evHost.innerHTML = `
+      <div class="text-[10px] text-slate-400 uppercase tracking-wider">Per-Job Ground-Truth Evidence</div>
+      ${calLine}
+      <div class="overflow-x-auto rounded-lg border border-borderline bg-obsidian">
+        <table class="w-full text-left text-[10px]">
+          <thead class="border-b border-borderline text-slate-500">
+            <tr>
+              <th class="p-1.5">Job</th>
+              <th class="p-1.5">Off</th>
+              <th class="p-1.5">Exit/Sig</th>
+              <th class="p-1.5">WD</th>
+              <th class="p-1.5">Wr</th>
+              <th class="p-1.5">Final</th>
+              <th class="p-1.5">Reap</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-borderline/50">
+            ${rows
+              .map((r) => {
+                const bad = r.writes_accepted > 1 || !r.consistent || !r.reaped;
+                const rowCls = bad ? "text-rose-300 bg-rose-950/20" : "text-slate-300";
+                const tag = r.sigstop_tested ? " (SIGSTOP)" : "";
+                return `<tr class="${rowCls}">
+                  <td class="p-1.5 font-semibold">#${r.job_id}${tag}</td>
+                  <td class="p-1.5">${r.offset_ms >= 0 ? "+" : ""}${r.offset_ms}ms</td>
+                  <td class="p-1.5">${r.exit_code ?? "—"}/${escapeHtml(r.exit_signal || "—")}</td>
+                  <td class="p-1.5">${r.watchdog_fired ? "Fired" : "No"}</td>
+                  <td class="p-1.5">${r.writes_accepted}/${r.writes_attempted}</td>
+                  <td class="p-1.5">${escapeHtml(r.final_status)}</td>
+                  <td class="p-1.5">${r.reaped ? "OK" : "ZOMBIE"}</td>
+                </tr>
+                <tr class="${rowCls} border-b border-borderline/60">
+                  <td colspan="7" class="px-1.5 pb-1.5 pt-0 text-[9px] opacity-85">${escapeHtml(r.reason || "")}</td>
+                </tr>`;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+      ${offsetTable}`;
+  } else {
+    evHost.classList.add("hidden");
+    evHost.innerHTML = "";
+  }
+
+  if (raceTheater.codeDiff) {
+    diffHost.classList.remove("hidden");
+    const linesHtml = raceTheater.codeDiff
+      .split("\n")
+      .map((line) => {
+        const cls = line.startsWith("-")
+          ? "text-rose-300"
+          : line.startsWith("+")
+            ? "text-emerald-300"
+            : "text-slate-300";
+        return `<div class="${cls}">${escapeHtml(line)}</div>`;
+      })
+      .join("");
+    diffHost.innerHTML = `
+      <div class="text-[10px] text-slate-400 uppercase tracking-wider">Naive (-) vs. Guarded (+) Diff</div>
+      <pre class="rounded-lg border border-borderline bg-obsidian p-2.5 text-[10px] overflow-x-auto leading-relaxed">${linesHtml}</pre>`;
+  } else {
+    diffHost.classList.add("hidden");
+    diffHost.innerHTML = "";
+  }
+}
+
+function eventVisualMeta(ev) {
+  switch (ev.kind) {
+    case "write_rejected_fenced":
+      return { color: "#f59e0b", tag: "FENCED", fill: "#451a03" };
+    case "orphan_killed":
+      return { color: "#fb7185", tag: "ORPHAN KILLED", fill: "#4c0519" };
+    case "epoch_bump":
+      return { color: "#38bdf8", tag: `EP ${ev.data?.epoch ?? "+1"}`, fill: "#082f49" };
+    case "lock_acquired":
+      return { color: "#a855f7", tag: "NAIVE CLAIM", fill: "#3b0764" };
+    case "write_accepted":
+      return { color: "#34d399", tag: "ACCEPTED", fill: "#064e3b" };
+    case "signal_sent":
+    case "wake_signal":
+      return { color: "#f472b6", tag: ev.data?.signal || "SIG", fill: "#500724" };
+    case "signal_received":
+      return { color: "#60a5fa", tag: "RECV", fill: "#172554" };
+    case "naive_watchdog_fired":
+      return { color: "#f43f5e", tag: "WATCHDOG", fill: "#4c0519" };
+    case "timeout_lost_race":
+      return { color: "#fbbf24", tag: "T/O LOST", fill: "#451a03" };
+    case "child_reaped":
+      return { color: "#22d3ee", tag: "REAPED", fill: "#083344" };
+    case "reaped":
+    case "child_exit":
+      return { color: "#34d399", tag: "EXIT", fill: "#064e3b" };
+    case "worker_declared_offline":
+      return { color: "#fb7185", tag: "OFFLINE", fill: "#4c0519" };
+    case "state_change":
+      return { color: "#38bdf8", tag: ev.data?.status || "STATE", fill: "#0c4a6e" };
+    case "phase_start":
+      return { color: "#fbbf24", tag: "PHASE", fill: "#451a03" };
+    case "verdict":
+      return { color: "#10b981", tag: "VERDICT", fill: "#064e3b" };
+    default:
+      return { color: "#94a3b8", tag: ev.kind.toUpperCase(), fill: "#1e293b" };
+  }
+}
+
+function renderTheaterEventInspector(ev) {
+  const el = document.getElementById("rt-event-detail");
+  if (!ev) {
+    el.innerHTML = `<div class="text-slate-500 text-[11px]">Click any event node in the SVG timeline to inspect its SQL guard, signal, PID, PGID, and epoch.</div>`;
+    return;
+  }
+  const d = ev.data || {};
+  el.innerHTML = `
+    <div class="rounded-lg border border-borderline bg-obsidian p-3 space-y-2">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-sky-300 font-semibold">#${ev.seq} · ${escapeHtml(ev.kind)}</span>
+        <span class="text-[11px] text-slate-400">t = ${ev.t_ms} ms</span>
+      </div>
+      <div class="text-slate-200 leading-relaxed">${escapeHtml(ev.label)}</div>
+    </div>
+    <div class="grid grid-cols-2 gap-2 rounded-lg border border-borderline bg-obsidian p-3 text-[11px]">
+      <div><span class="text-slate-500">Lane:</span> <span class="text-slate-200">${escapeHtml(ev.lane)}</span></div>
+      <div><span class="text-slate-500">Job ID:</span> <span class="text-slate-200">${d.job_id ?? "—"}</span></div>
+      <div><span class="text-slate-500">PID:</span> <span class="text-slate-200">${d.pid ?? "—"}</span></div>
+      <div><span class="text-slate-500">PGID:</span> <span class="text-slate-200">${d.pgid ?? "—"}</span></div>
+      <div><span class="text-slate-500">Epoch:</span> <span class="text-slate-200">${d.epoch ?? "—"}</span></div>
+      <div><span class="text-slate-500">Signal:</span> <span class="text-slate-200">${escapeHtml(d.signal || "—")}</span></div>
+      <div><span class="text-slate-500">Status:</span> <span class="text-slate-200">${escapeHtml(d.status || "—")}</span></div>
+      <div><span class="text-slate-500">Rows:</span> <span class="text-slate-200">${d.rows ?? "—"}</span></div>
+    </div>
+    ${
+      d.sql
+        ? `<div>
+             <div class="text-[10px] text-slate-500 uppercase mb-1">SQL / Guard</div>
+             <pre class="rounded-lg border border-borderline bg-obsidian p-2.5 text-[10px] text-amber-200 whitespace-pre-wrap">${escapeHtml(d.sql)}</pre>
+           </div>`
+        : ""
+    }
+  `;
+}
+
+function renderTheaterSvg() {
+  const host = document.getElementById("rt-svg-host");
+  const events = raceTheater.displayedEvents;
+  document.getElementById("rt-event-count").textContent = `${events.length} event${events.length === 1 ? "" : "s"}`;
+
+  if (events.length === 0) {
+    host.innerHTML = `<div class="text-xs font-mono text-slate-500 py-12 text-center">Waiting for real OS &amp; PostgreSQL events...</div>`;
+    return;
+  }
+
+  // Ordered lanes: orchestrator, postgres, then worker:* sorted by PID
+  const laneSet = new Set(["orchestrator", "postgres"]);
+  for (const ev of events) {
+    if (ev.lane) laneSet.add(ev.lane);
+  }
+  const lanes = Array.from(laneSet).sort((a, b) => {
+    const rank = (x) => (x === "orchestrator" ? 0 : x === "postgres" ? 1 : 2);
+    if (rank(a) !== rank(b)) return rank(a) - rank(b);
+    return a.localeCompare(b);
+  });
+
+  const leftPad = 145;
+  const rightPad = 70;
+  const topPad = 36;
+  const laneHeight = 62;
+  const colStep = 84;
+  const width = Math.max(760, leftPad + events.length * colStep + rightPad);
+  const height = topPad + lanes.length * laneHeight + 28;
+
+  const laneY = new Map();
+  lanes.forEach((l, i) => laneY.set(l, topPad + i * laneHeight + laneHeight / 2));
+
+  let svg = `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" class="font-mono select-none">`;
+  svg += `<defs><marker id="rt-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f472b6"/></marker></defs>`;
+
+  // Lane backgrounds & labels
+  lanes.forEach((l, idx) => {
+    const y = laneY.get(l);
+    const bandY = topPad + idx * laneHeight;
+    svg += `<rect x="0" y="${bandY}" width="${width}" height="${laneHeight}" fill="${idx % 2 === 0 ? "#080d16" : "#0b111c"}" />`;
+    svg += `<line x1="${leftPad}" y1="${y}" x2="${width - 20}" y2="${y}" stroke="#1e293b" stroke-width="1.5" stroke-dasharray="4 4" />`;
+    svg += `<text x="14" y="${y + 4}" fill="#cbd5e1" font-size="11" font-weight="600">${escapeHtml(l)}</text>`;
+  });
+
+  // Event nodes & signal arrows
+  events.forEach((ev, idx) => {
+    const x = leftPad + idx * colStep + 34;
+    const y = laneY.get(ev.lane) ?? topPad + 30;
+    const meta = eventVisualMeta(ev);
+    const selected = raceTheater.selectedSeq === ev.seq;
+
+    // Time tick along top axis
+    svg += `<line x1="${x}" y1="22" x2="${x}" y2="${height - 12}" stroke="#0f172a" stroke-width="1" />`;
+    svg += `<text x="${x}" y="16" text-anchor="middle" fill="#64748b" font-size="9">${ev.t_ms}ms</text>`;
+
+    // Signal arrow from orchestrator to target worker:<pid>
+    if ((ev.kind === "signal_sent" || ev.kind === "wake_signal") && ev.data?.pid) {
+      const targetLane = `worker:${ev.data.pid}`;
+      if (laneY.has(targetLane)) {
+        const ty = laneY.get(targetLane);
+        svg += `<line x1="${x}" y1="${y + 10}" x2="${x}" y2="${ty - 12}" stroke="#f472b6" stroke-width="1.5" marker-end="url(#rt-arrow)" />`;
+      }
+    }
+
+    // Node pill + circle
+    svg += `<g data-rt-seq="${ev.seq}" class="cursor-pointer">`;
+    svg += `<circle cx="${x}" cy="${y}" r="${selected ? 11 : 8}" fill="${meta.fill}" stroke="${meta.color}" stroke-width="${selected ? 2.5 : 1.8}" />`;
+    svg += `<text x="${x}" y="${y + 3}" text-anchor="middle" fill="${meta.color}" font-size="8" font-weight="700">${ev.seq}</text>`;
+    svg += `<rect x="${x - 34}" y="${y + 12}" width="68" height="15" rx="3" fill="${meta.fill}" stroke="${meta.color}" stroke-opacity="0.5" />`;
+    svg += `<text x="${x}" y="${y + 22}" text-anchor="middle" fill="${meta.color}" font-size="8" font-weight="600">${escapeHtml(meta.tag.slice(0, 11))}</text>`;
+    svg += `</g>`;
+  });
+
+  svg += `</svg>`;
+  host.innerHTML = svg;
+  host.scrollLeft = host.scrollWidth;
+}
+
+function updateCardSummaryFromVerdict(raceId, verdict) {
+  const resultBox = document.querySelector(`[data-race-result="${raceId}"]`);
+  if (!resultBox || !verdict) return;
+  if (verdict.violation_observed) {
+    resultBox.className = "rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-[11px] font-mono text-rose-200";
+  } else if (verdict.passed) {
+    resultBox.className = "rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-2 text-[11px] font-mono text-emerald-200";
+  } else {
+    resultBox.className = "rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] font-mono text-amber-200";
+  }
+  resultBox.textContent = verdict.headline || "Done";
+}
+
+async function startRaceRun(raceId, mode, { openModal = true } = {}) {
+  clearReplayTimers();
+  closeRaceSse();
+
+  const res = await apiRequest(`/api/races/${raceId}/start?mode=${encodeURIComponent(mode)}`, "POST");
+  raceTheater.runId = res.run_id;
+  raceTheater.race = raceId;
+  raceTheater.mode = mode;
+  raceTheater.status = "running";
+  raceTheater.events = [];
+  raceTheater.displayedEvents = [];
+  raceTheater.verdict = null;
+  raceTheater.codeDiff = "";
+  raceTheater.jobIds = [];
+  raceTheater.selectedSeq = null;
+
+  apiRequest(`/api/races/runs/${res.run_id}`)
+    .then((snap) => {
+      if (snap && snap.code_diff) {
+        raceTheater.codeDiff = snap.code_diff;
+        renderTheaterEvidenceAndDiff();
+      }
+    })
+    .catch(() => {});
+
+  if (openModal) {
+    setTheaterDocked(false);
+  }
+  updateTheaterChrome();
+  renderTheaterSvg();
+  renderTheaterEventInspector(null);
+
+  return new Promise((resolve) => {
+    const src = new EventSource(`/api/races/runs/${res.run_id}/stream`);
+    raceTheater.source = src;
+
+    src.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data);
+        raceTheater.events.push(ev);
+        raceTheater.displayedEvents.push(ev);
+        if (ev.data?.job_id && !raceTheater.jobIds.includes(ev.data.job_id)) {
+          raceTheater.jobIds.push(ev.data.job_id);
+        }
+        updateTheaterChrome();
+        renderTheaterSvg();
+      } catch (err) {
+        console.error("Race SSE parse error:", err);
+      }
+    };
+
+    src.addEventListener("done", (msg) => {
+      try {
+        const snap = JSON.parse(msg.data);
+        raceTheater.status = snap.status;
+        raceTheater.verdict = snap.verdict;
+        raceTheater.codeDiff = snap.code_diff || raceTheater.codeDiff;
+        raceTheater.jobIds = snap.job_ids || raceTheater.jobIds;
+        if (snap.verdict) {
+          updateCardSummaryFromVerdict(raceId, snap.verdict);
+        }
+      } catch (err) {
+        console.error("Race done parse error:", err);
+      }
+      closeRaceSse();
+      updateTheaterChrome();
+      renderTheaterSvg();
+      resolve(raceTheater.verdict);
+    });
+
+    src.onerror = () => {
+      closeRaceSse();
+      resolve(raceTheater.verdict);
+    };
+  });
+}
+
+function replayRaceEvents() {
+  if (raceTheater.events.length === 0) return;
+  clearReplayTimers();
+  raceTheater.displayedEvents = [];
+  raceTheater.selectedSeq = null;
+  renderTheaterSvg();
+  renderTheaterEventInspector(null);
+
+  const baseT = raceTheater.events[0].t_ms;
+  raceTheater.events.forEach((ev) => {
+    const delay = Math.max(0, ev.t_ms - baseT);
+    const tid = setTimeout(() => {
+      raceTheater.displayedEvents.push(ev);
+      updateTheaterChrome();
+      renderTheaterSvg();
+    }, delay);
+    raceTheater.replayTimers.push(tid);
+  });
+}
+
+async function runAllRaces() {
+  const allBtn = document.getElementById("btn-run-all-races");
+  const summaryEl = document.getElementById("race-lab-summary");
+  allBtn.disabled = true;
+  allBtn.textContent = "Running All 6...";
+  allBtn.classList.add("opacity-60");
+
+  let passedCount = 0;
+  try {
+    for (let i = 0; i < RACE_LAB_DEFS.length; i++) {
+      const def = RACE_LAB_DEFS[i];
+      const mode = raceTheater.cardModes[def.id] || "guarded";
+      summaryEl.textContent = `Running ${i + 1}/6: ${def.title} (${mode})...`;
+      try {
+        const verdict = await startRaceRun(def.id, mode, { openModal: i === 0 });
+        if (verdict && verdict.passed) passedCount += 1;
+      } catch (err) {
+        showToast(`${def.id} failed: ${err.message}`, "danger");
+      }
+    }
+    summaryEl.textContent = `Completed: ${passedCount}/${RACE_LAB_DEFS.length} runs passed`;
+  } finally {
+    allBtn.disabled = false;
+    allBtn.textContent = "Run All 6 Races";
+    allBtn.classList.remove("opacity-60");
+  }
+}
+
+// Race Lab & Race Theater Event Bindings
+document.getElementById("race-lab-grid").addEventListener("click", (e) => {
+  const modeBtn = e.target.closest("[data-card-mode]");
+  if (modeBtn) {
+    const [raceId, mode] = modeBtn.dataset.cardMode.split(":");
+    raceTheater.cardModes[raceId] = mode;
+    renderRaceLabCards();
+    return;
+  }
+  const runBtn = e.target.closest("[data-race-run]");
+  if (runBtn) {
+    const raceId = runBtn.dataset.raceRun;
+    const mode = raceTheater.cardModes[raceId] || "guarded";
+    startRaceRun(raceId, mode, { openModal: true }).catch((err) => {
+      showToast(`Could not start race: ${err.message}`, "danger");
+    });
+  }
+});
+
+document.getElementById("btn-run-all-races").addEventListener("click", runAllRaces);
+
+document.getElementById("rt-mode-group").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-rt-mode]");
+  if (!btn || raceTheater.status === "running") return;
+  raceTheater.mode = btn.dataset.rtMode;
+  if (raceTheater.race) {
+    raceTheater.cardModes[raceTheater.race] = raceTheater.mode;
+    renderRaceLabCards();
+  }
+  updateTheaterChrome();
+});
+
+document.getElementById("rt-btn-rerun").addEventListener("click", () => {
+  if (!raceTheater.race || raceTheater.status === "running") return;
+  startRaceRun(raceTheater.race, raceTheater.mode, { openModal: true }).catch((err) => {
+    showToast(`Re-run failed: ${err.message}`, "danger");
+  });
+});
+
+document.getElementById("rt-btn-replay").addEventListener("click", replayRaceEvents);
+
+const handleAbort = async () => {
+  if (!raceTheater.runId) return;
+  try {
+    await apiRequest(`/api/races/runs/${raceTheater.runId}/abort`, "POST");
+    showToast("Race run aborted", "warn");
+  } catch (err) {
+    showToast(`Abort error: ${err.message}`, "danger");
+  }
+};
+document.getElementById("rt-btn-abort").addEventListener("click", handleAbort);
+document.getElementById("rt-dock-abort").addEventListener("click", handleAbort);
+
+document.getElementById("rt-btn-dock").addEventListener("click", () => setTheaterDocked(true));
+document.getElementById("rt-dock-expand").addEventListener("click", () => setTheaterDocked(false));
+document.getElementById("rt-btn-close").addEventListener("click", closeRaceTheater);
+
+document.getElementById("rt-svg-host").addEventListener("click", (e) => {
+  const node = e.target.closest("[data-rt-seq]");
+  if (!node) return;
+  const seq = Number(node.dataset.rtSeq);
+  raceTheater.selectedSeq = seq;
+  const ev = raceTheater.displayedEvents.find((x) => x.seq === seq) || null;
+  renderTheaterSvg();
+  renderTheaterEventInspector(ev);
+});
+
+document.getElementById("rt-job-links").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-rt-inspect]");
+  if (!btn) return;
+  openJobInspector(Number(btn.dataset.rtInspect));
+});
+
+renderRaceLabCards();
 
 // Boot: load task schemas immediately even before first SSE tick, then connect SSE
 apiRequest("/api/tasks")

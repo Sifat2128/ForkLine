@@ -181,6 +181,17 @@
             <!-- Populated dynamically from TASK_REGISTRY schema -->
           </div>
 
+          <div class="flex items-center rounded-lg bg-obsidian border border-borderline px-2.5 py-1 text-xs font-mono focus-within:border-sky-500/70 transition" title="Higher priority runs sooner; aging adds +1 per 10s wait">
+            <label for="job-priority" class="text-slate-500 mr-2">pri:</label>
+            <input
+              id="job-priority"
+              type="number"
+              step="1"
+              value="0"
+              class="w-14 bg-transparent text-slate-100 focus:outline-none"
+            />
+          </div>
+
           <button
             type="submit"
             class="px-3.5 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/40 text-xs font-mono font-medium transition cursor-pointer"
@@ -286,6 +297,7 @@
             <button data-filter="ALL" class="filter-btn px-2 py-1 rounded bg-slate-700 text-slate-100 cursor-pointer">ALL</button>
             <button data-filter="QUEUED" class="filter-btn px-2 py-1 rounded text-slate-400 hover:bg-slate-800 cursor-pointer">QUEUED</button>
             <button data-filter="RUNNING" class="filter-btn px-2 py-1 rounded text-slate-400 hover:bg-slate-800 cursor-pointer">RUNNING</button>
+            <button data-filter="SUSPENDED" class="filter-btn px-2 py-1 rounded text-slate-400 hover:bg-slate-800 cursor-pointer">SUSPENDED</button>
             <button data-filter="COMPLETED" class="filter-btn px-2 py-1 rounded text-slate-400 hover:bg-slate-800 cursor-pointer">COMPLETED</button>
             <button data-filter="TIMED_OUT" class="filter-btn px-2 py-1 rounded text-slate-400 hover:bg-slate-800 cursor-pointer">TIMED_OUT</button>
             <button data-filter="FAILED" class="filter-btn px-2 py-1 rounded text-slate-400 hover:bg-slate-800 cursor-pointer">FAILED</button>
@@ -317,6 +329,35 @@
         </div>
       </div>
 
+    </section>
+
+    <!-- Race Condition Lab -->
+    <section class="glass-panel rounded-xl overflow-hidden">
+      <div class="px-4 py-3 border-b border-borderline flex flex-wrap items-center justify-between gap-3 bg-panel/60">
+        <div class="flex items-center gap-2.5">
+          <h2 class="text-xs font-mono font-semibold uppercase tracking-wider text-slate-200">
+            Race Condition Lab
+          </h2>
+          <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/30">
+            LIVE CONCURRENCY PROBES
+          </span>
+          <span id="race-lab-summary" class="text-[11px] font-mono text-slate-400">
+            Run any probe to observe live DB/OS contention &amp; fencing
+          </span>
+        </div>
+
+        <button
+          id="btn-run-all-races"
+          type="button"
+          class="px-3.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/45 text-xs font-mono font-semibold transition cursor-pointer"
+        >
+          Run All 6 Races
+        </button>
+      </div>
+
+      <div id="race-lab-grid" class="p-4 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+        <!-- Populated by app.js -->
+      </div>
     </section>
 
     <!-- Bottom Grid: Lifecycle Event Stream (4 cols) + Live Worker Subprocess Terminals (8 cols) -->
@@ -394,6 +435,69 @@
       </div>
       <div id="modal-job-body" class="p-4 space-y-3 font-mono text-xs max-h-[75vh] overflow-y-auto"></div>
     </div>
+  </div>
+
+  <!-- Race Theater Modal -->
+  <div id="race-theater-modal" class="hidden fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
+    <div class="w-full max-w-[1400px] h-[88vh] rounded-xl border border-borderline bg-surface shadow-2xl flex flex-col overflow-hidden">
+      <!-- Header -->
+      <div class="px-4 py-3 border-b border-borderline bg-panel flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2.5 font-mono">
+          <span class="text-[10px] px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/35 uppercase">Race Theater</span>
+          <h3 id="rt-title" class="text-sm font-semibold text-slate-100">—</h3>
+          <span id="rt-analogue" class="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">—</span>
+          <span id="rt-status-pill" class="text-[10px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35">IDLE</span>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 font-mono text-xs">
+          <div id="rt-mode-group" class="inline-flex rounded-lg border border-borderline bg-obsidian p-0.5 text-[11px]">
+            <button type="button" data-rt-mode="naive" class="rt-mode-btn px-2.5 py-1 rounded text-slate-400 hover:text-slate-200 cursor-pointer">Naive</button>
+            <button type="button" data-rt-mode="guarded" class="rt-mode-btn px-2.5 py-1 rounded bg-slate-700 text-slate-100 cursor-pointer">Guarded</button>
+            <button type="button" data-rt-mode="both" class="rt-mode-btn px-2.5 py-1 rounded text-slate-400 hover:text-slate-200 cursor-pointer">Both</button>
+          </div>
+          <button id="rt-btn-rerun" type="button" class="px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/40 cursor-pointer">Re-run</button>
+          <button id="rt-btn-replay" type="button" class="hidden px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 cursor-pointer">Replay</button>
+          <button id="rt-btn-abort" type="button" class="hidden px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/40 cursor-pointer">Abort</button>
+          <button id="rt-btn-dock" type="button" class="px-2.5 py-1 rounded-lg bg-obsidian hover:bg-slate-800 text-slate-300 border border-borderline cursor-pointer">Dock / Minimize</button>
+          <button id="rt-btn-close" type="button" class="px-2.5 py-1 rounded-lg bg-obsidian hover:bg-slate-800 text-slate-400 hover:text-slate-200 border border-borderline cursor-pointer">Close</button>
+        </div>
+      </div>
+
+      <!-- Verdict Banner -->
+      <div id="rt-verdict" class="px-4 py-2.5 border-b border-borderline bg-obsidian/80 font-mono text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2">
+        <span id="rt-verdict-text">Waiting for events...</span>
+        <div id="rt-job-links" class="flex flex-wrap items-center gap-1.5"></div>
+      </div>
+
+      <!-- Swimlanes + Event Inspector -->
+      <div class="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
+        <div id="rt-svg-host" class="lg:col-span-8 bg-[#06090f] overflow-auto p-4 border-b lg:border-b-0 lg:border-r border-borderline">
+          <div class="text-xs font-mono text-slate-500 py-12 text-center">Waiting for real OS &amp; PostgreSQL events...</div>
+        </div>
+        <div class="lg:col-span-4 bg-panel/40 flex flex-col min-h-0">
+          <div class="px-3.5 py-2 border-b border-borderline font-mono text-[11px] uppercase tracking-wider text-slate-400 flex items-center justify-between">
+            <span>Inspector &amp; Evidence</span>
+            <span id="rt-event-count" class="text-slate-500">0 events</span>
+          </div>
+          <div class="p-3.5 font-mono text-xs space-y-3 overflow-y-auto flex-1 text-slate-300">
+            <div id="rt-event-detail" class="space-y-2.5">
+              <div class="text-slate-500 text-[11px]">Click any event node in the SVG timeline to inspect its SQL guard, signal, PID, PGID, and epoch.</div>
+            </div>
+            <div id="rt-job-evidence" class="hidden space-y-1.5"></div>
+            <div id="rt-code-diff" class="hidden space-y-1"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Minimized / Docked Race Theater Bar -->
+  <div id="race-theater-dock" class="hidden fixed bottom-4 left-4 z-40 rounded-xl border border-sky-500/40 bg-panel/95 backdrop-blur-md shadow-2xl px-4 py-2.5 flex items-center gap-3 font-mono text-xs">
+    <span class="w-2 h-2 rounded-full bg-sky-400 animate-pulse"></span>
+    <span id="rt-dock-title" class="text-slate-100 font-semibold">Race Theater</span>
+    <span id="rt-dock-status" class="text-[11px] text-slate-400">running</span>
+    <button id="rt-dock-expand" type="button" class="px-2.5 py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 cursor-pointer">Expand</button>
+    <button id="rt-dock-abort" type="button" class="hidden px-2.5 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/40 cursor-pointer">Abort</button>
   </div>
 
   <!-- Toast Container -->
